@@ -40,7 +40,6 @@
             "climate_entity": "Climate entity",
             "temperature_sensor": "Temperature sensor (optional, defaults to the unit's own reading)",
             "sleep_timer": "Sleep timer (optional, pauses control while active)",
-            "default_target": "Starting target",
             "allow_heat": "Allow heating",
             "allow_cool": "Allow cooling",
             "fan_mode": "Fan mode",
@@ -59,7 +58,6 @@
             "climate_entity": "Climate entity",
             "temperature_sensor": "Temperature sensor (optional, defaults to the unit's own reading)",
             "sleep_timer": "Sleep timer (optional, pauses control while active)",
-            "default_target": "Starting target",
             "allow_heat": "Allow heating",
             "allow_cool": "Allow cooling",
             "fan_mode": "Fan mode",
@@ -72,29 +70,30 @@
         },
         "overnight": {
           "title": "Overnight profile",
-          "description": "Runs inside the time window. Starts when the room drifts this far from the target, and stops once it is back at the target plus the stop margin.",
+          "description": "Runs inside the time window. Cooling starts once the room is at or above the cool trigger, heating once it is at or below the heat trigger. The unit stops when the room is the swing back past its trigger (the stop point), and is commanded to the stop point plus the push (negative pushes command a gentler setpoint). Both triggers can be changed later from the room's number entities without a reload.",
           "data": {
             "overnight_enabled": "Enabled",
             "overnight_window_start": "Window start",
             "overnight_window_end": "Window end",
-            "overnight_start_margin": "Start margin",
-            "overnight_stop_margin": "Stop margin",
-            "overnight_overdrive": "Overdrive",
+            "overnight_cool_above": "Cool when at or above",
+            "overnight_heat_below": "Heat when at or below",
+            "overnight_swing": "Swing (how far back past the trigger to stop)",
+            "overnight_push": "Push (setpoint beyond the stop point)",
             "overnight_allow_heat": "Allow heating in this profile"
           }
         },
         "solar": {
           "title": "Solar profile",
-          "description": "Runs inside the time window while there is enough excess solar. The target is shifted by the offset, and rooms share the export in priority order (lowest number first).",
+          "description": "Runs inside the time window while there is enough excess solar; rooms share the export in priority order (lowest number first). Cooling starts once the room is at or above the cool trigger, heating once it is at or below the heat trigger. The unit stops when the room is the swing back past its trigger (the stop point), and is commanded to the stop point plus the push (negative pushes command a gentler setpoint). Both triggers can be changed later from the room's number entities without a reload.",
           "data": {
             "solar_enabled": "Enabled",
             "solar_window_start": "Window start",
             "solar_window_end": "Window end",
-            "solar_start_margin": "Start margin",
-            "solar_stop_margin": "Stop margin",
-            "solar_overdrive": "Overdrive",
+            "solar_cool_above": "Cool when at or above",
+            "solar_heat_below": "Heat when at or below",
+            "solar_swing": "Swing (how far back past the trigger to stop)",
+            "solar_push": "Push (setpoint beyond the stop point)",
             "solar_allow_heat": "Allow heating in this profile",
-            "solar_target_offset": "Target offset",
             "solar_est_load_w": "Estimated power draw (W)",
             "solar_priority": "Priority"
           }
@@ -102,6 +101,9 @@
       },
       "abort": {
         "reconfigure_successful": "Room updated."
+      },
+      "error": {
+        "sides_too_close": "The cool trigger must be at least 2° above the heat trigger."
       }
     }
   },
@@ -112,8 +114,17 @@
       }
     },
     "number": {
-      "target": {
-        "name": "Target"
+      "overnight_cool_above": {
+        "name": "Night cool above"
+      },
+      "overnight_heat_below": {
+        "name": "Night heat below"
+      },
+      "solar_cool_above": {
+        "name": "Solar cool above"
+      },
+      "solar_heat_below": {
+        "name": "Solar heat below"
       }
     },
     "sensor": {

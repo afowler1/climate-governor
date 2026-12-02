@@ -52,15 +52,28 @@ def in_window(now: time, start: time | None, end: time | None) -> bool:
     return now >= start or now < end
 
 
+# Keep a stop point at least this far from the opposite side's trigger, so
+# cooling never stops where heating would start (and vice versa).
+MIN_STOP_GAP = 1.0
+# The smallest gap allowed between the heat and cool triggers of a profile.
+MIN_SIDE_GAP = 2.0
+
+
 @dataclass(frozen=True, slots=True)
 class Profile:
-    """A band of behaviour that is active when its gate is open."""
+    """A band of behaviour that is active when its gate is open.
+
+    Each side has its own trigger: cooling starts at `cool_above` or warmer,
+    heating at `heat_below` or cooler. Once running, the unit stops after the
+    room has moved `swing` degrees back past the trigger, and is commanded to
+    `push` degrees beyond that stop point.
+    """
 
     name: str
-    start_margin: float
-    stop_margin: float
-    overdrive: float = 0.0
-    target_offset: float = 0.0
+    cool_above: float
+    heat_below: float
+    swing: float = 1.0
+    push: float = 0.0
     window_start: time | None = None
     window_end: time | None = None
     requires_solar: bool = False
@@ -96,7 +109,6 @@ class Inputs:
 
     now: datetime
     current: float | None
-    target: float
     unit_mode: str
     solar_ok: bool = False
     sleep_active: bool = False
@@ -142,16 +154,37 @@ def _stop(settings: RoomSettings, inputs: Inputs, reason: str, profile: str | No
     return Decision(ActionKind.STOP, reason, profile, HvacMode.OFF)
 
 
+def cools(settings: RoomSettings, profile: Profile) -> bool:
+    """Return True if the profile may cool."""
+    return settings.allow_cool and profile.allow_cool
+
+
+def heats(settings: RoomSettings, profile: Profile) -> bool:
+    """Return True if the profile may heat."""
+    return settings.allow_heat and profile.allow_heat
+
+
+def stop_points(settings: RoomSettings, profile: Profile) -> tuple[float, float]:
+    """Return where cooling and heating stop, as (stop_cool_at, stop_heat_at)."""
+    stop_cool = profile.cool_above - profile.swing
+    stop_heat = profile.heat_below + profile.swing
+    if cools(settings, profile) and heats(settings, profile):
+        stop_cool = max(stop_cool, profile.heat_below + MIN_STOP_GAP)
+        stop_heat = min(stop_heat, profile.cool_above - MIN_STOP_GAP)
+    return stop_cool, stop_heat
+
+
 def _start(
-    settings: RoomSettings, inputs: Inputs, profile: Profile, target: float, mode: HvacMode
+    settings: RoomSettings, inputs: Inputs, profile: Profile, mode: HvacMode
 ) -> Decision:
     if not _elapsed(inputs.last_change, inputs.now, settings.min_off):
         return Decision(ActionKind.NONE, R_MIN_OFF, profile.name)
+    stop_cool, stop_heat = stop_points(settings, profile)
     if mode is HvacMode.HEAT:
-        raw = target + profile.overdrive
+        raw = stop_heat + profile.push
         reason = R_STARTED_HEAT
     else:
-        raw = target - profile.overdrive
+        raw = stop_cool - profile.push
         reason = R_STARTED_COOL
     setpoint = snap(raw, settings.step, settings.min_set, settings.max_set)
     return Decision(
@@ -177,24 +210,24 @@ def decide(settings: RoomSettings, inputs: Inputs) -> Decision:
     if inputs.current is None:
         return Decision(ActionKind.NONE, R_NO_TEMPERATURE, profile.name)
 
-    target = inputs.target + profile.target_offset
     current = inputs.current
+    stop_cool, stop_heat = stop_points(settings, profile)
 
     if inputs.unit_mode == HvacMode.HEAT:
-        if current >= target + profile.stop_margin:
+        if current >= stop_heat:
             return _stop(settings, inputs, R_TARGET_REACHED, profile.name)
         return Decision(ActionKind.NONE, R_HEATING, profile.name)
 
     if inputs.unit_mode == HvacMode.COOL:
-        if current <= target - profile.stop_margin:
+        if current <= stop_cool:
             return _stop(settings, inputs, R_TARGET_REACHED, profile.name)
         return Decision(ActionKind.NONE, R_COOLING, profile.name)
 
     if inputs.unit_mode == HvacMode.OFF:
-        if settings.allow_heat and profile.allow_heat and current <= target - profile.start_margin:
-            return _start(settings, inputs, profile, target, HvacMode.HEAT)
-        if settings.allow_cool and profile.allow_cool and current >= target + profile.start_margin:
-            return _start(settings, inputs, profile, target, HvacMode.COOL)
+        if heats(settings, profile) and current <= profile.heat_below:
+            return _start(settings, inputs, profile, HvacMode.HEAT)
+        if cools(settings, profile) and current >= profile.cool_above:
+            return _start(settings, inputs, profile, HvacMode.COOL)
         return Decision(ActionKind.NONE, R_IN_BAND, profile.name)
 
     return Decision(ActionKind.NONE, R_OTHER_MODE, profile.name)
@@ -205,25 +238,25 @@ def fmt(value: float) -> str:
     return f"{value:g}"
 
 
-def band(profile: Profile, target: float) -> dict[str, float]:
-    """Return the trigger and stop points for a profile at a target."""
-    centre = target + profile.target_offset
+def band(settings: RoomSettings, profile: Profile) -> dict[str, float | None]:
+    """Return the trigger and stop points for a profile (None for a side it never runs)."""
+    stop_cool, stop_heat = stop_points(settings, profile)
+    cool, heat = cools(settings, profile), heats(settings, profile)
     return {
-        "heat_below": centre - profile.start_margin,
-        "cool_above": centre + profile.start_margin,
-        "stop_heat_at": centre + profile.stop_margin,
-        "stop_cool_at": centre - profile.stop_margin,
+        "heat_below": profile.heat_below if heat else None,
+        "cool_above": profile.cool_above if cool else None,
+        "stop_heat_at": stop_heat if heat else None,
+        "stop_cool_at": stop_cool if cool else None,
     }
 
 
-def band_summary(settings: RoomSettings, profile: Profile, target: float) -> str:
+def band_summary(settings: RoomSettings, profile: Profile) -> str:
     """Return a short human description of when the unit will start."""
-    points = band(profile, target)
     parts = []
-    if settings.allow_cool and profile.allow_cool:
-        parts.append(f"cool \u2265{fmt(points['cool_above'])}\u00b0")
-    if settings.allow_heat and profile.allow_heat:
-        parts.append(f"heat \u2264{fmt(points['heat_below'])}\u00b0")
+    if cools(settings, profile):
+        parts.append(f"cool \u2265{fmt(profile.cool_above)}\u00b0")
+    if heats(settings, profile):
+        parts.append(f"heat \u2264{fmt(profile.heat_below)}\u00b0")
     return " \u00b7 ".join(parts)
 
 

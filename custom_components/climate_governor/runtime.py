@@ -11,7 +11,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
@@ -24,34 +24,34 @@ from .const import (
     CONF_ALLOW_COOL,
     CONF_ALLOW_HEAT,
     CONF_CLIMATE,
-    CONF_DEFAULT_TARGET,
+    CONF_COOL_ABOVE,
     CONF_ENABLED,
     CONF_EST_LOAD_W,
     CONF_EXPORT_SENSOR,
     CONF_FAN_MODE,
+    CONF_HEAT_BELOW,
     CONF_MAX_SENSOR_AGE,
     CONF_MAX_SET,
     CONF_MIN_OFF,
     CONF_MIN_ON,
     CONF_MIN_SET,
-    CONF_OVERDRIVE,
     CONF_PROFILE_HEAT,
     CONF_PRIORITY,
+    CONF_PUSH,
     CONF_RESERVE_W,
     CONF_SLEEP_TIMER,
     CONF_SMOOTHING_MINUTES,
-    CONF_START_MARGIN,
-    CONF_STOP_MARGIN,
-    CONF_TARGET_OFFSET,
+    CONF_SWING,
     CONF_TEMP_SENSOR,
     CONF_WINDOW_END,
     CONF_WINDOW_START,
+    DEFAULT_COOL_ABOVE,
+    DEFAULT_HEAT_BELOW,
     DEFAULT_MAX_SENSOR_AGE,
     DEFAULT_MIN_OFF,
     DEFAULT_MIN_ON,
     DEFAULT_RESERVE_W,
     DEFAULT_SMOOTHING_MINUTES,
-    DEFAULT_TARGET,
     EVALUATE_INTERVAL_SECONDS,
     PROFILE_OVERNIGHT,
     PROFILE_SOLAR,
@@ -65,13 +65,17 @@ from .const import (
 from .controller import (
     ActionKind,
     Decision,
+    MIN_SIDE_GAP,
     HvacMode,
     Inputs,
     Profile,
     RoomSettings,
     band,
     band_summary,
+    cools,
     decide,
+    fmt,
+    heats,
     next_profile,
     profile_window,
     R_MIN_OFF,
@@ -125,15 +129,24 @@ def _profile(data: Mapping[str, Any], name: str, requires_solar: bool) -> Profil
         return None
     return Profile(
         name=name,
-        start_margin=_number(data.get(key(CONF_START_MARGIN)), 2.0),
-        stop_margin=_number(data.get(key(CONF_STOP_MARGIN)), 0.0),
-        overdrive=_number(data.get(key(CONF_OVERDRIVE)), 0.0),
-        target_offset=_number(data.get(key(CONF_TARGET_OFFSET)), 0.0),
+        cool_above=_number(data.get(key(CONF_COOL_ABOVE)), DEFAULT_COOL_ABOVE),
+        heat_below=_number(data.get(key(CONF_HEAT_BELOW)), DEFAULT_HEAT_BELOW),
+        swing=_number(data.get(key(CONF_SWING)), 1.0),
+        push=_number(data.get(key(CONF_PUSH)), 0.0),
         window_start=_parse_time(data.get(key(CONF_WINDOW_START))),
         window_end=_parse_time(data.get(key(CONF_WINDOW_END))),
         requires_solar=requires_solar,
         allow_heat=bool(data.get(key(CONF_PROFILE_HEAT), True)),
     )
+
+
+def crowded_profiles(settings: RoomSettings) -> list[Profile]:
+    """Return the profiles whose heat and cool triggers are too close together."""
+    return [
+        p
+        for p in settings.profiles
+        if cools(settings, p) and heats(settings, p) and p.cool_above - p.heat_below < MIN_SIDE_GAP
+    ]
 
 
 def build_settings(data: Mapping[str, Any]) -> RoomSettings:
@@ -304,10 +317,14 @@ class SolarHub:
 class RoomRunner:
     """Evaluates one room and drives its climate entity."""
 
-    def __init__(self, hass: HomeAssistant, hub: SolarHub, subentry: ConfigSubentry) -> None:
+    def __init__(
+        self, hass: HomeAssistant, hub: SolarHub, entry: ConfigEntry, subentry: ConfigSubentry
+    ) -> None:
         data = subentry.data
         self.hass = hass
         self.hub = hub
+        self._entry = entry
+        self._data: dict[str, Any] = dict(data)
         self.room_id = subentry.subentry_id
         self.name = subentry.title
         self.climate: str = data[CONF_CLIMATE]
@@ -321,7 +338,6 @@ class RoomRunner:
         self.est_load_w = _number(data.get(f"{PROFILE_SOLAR}_{CONF_EST_LOAD_W}"), 1500)
         self.priority = int(_number(data.get(f"{PROFILE_SOLAR}_{CONF_PRIORITY}"), 1))
 
-        self.target = _number(data.get(CONF_DEFAULT_TARGET), DEFAULT_TARGET)
         self.enabled = True
         self.status = STATUS_IDLE
         self.reason: str | None = None
@@ -336,7 +352,7 @@ class RoomRunner:
         self.owned = False
         self._load(hub.saved.get(self.room_id))
 
-        self._restored: set[str] = set()
+        self._restored = False
         self._started = False
         # Until the unit has reported in since startup, keep showing the
         # status restored from before the restart instead of "unavailable".
@@ -393,29 +409,48 @@ class RoomRunner:
         self._status_restored = True
 
     @callback
-    def restore_target(self, value: float | None) -> None:
-        """Set the target restored from the last run."""
-        if value is not None:
-            self.target = value
-        self._mark_restored("number")
-
-    @callback
     def restore_enabled(self, value: bool) -> None:
         """Set the enabled flag restored from the last run."""
         self.enabled = value
-        self._mark_restored("switch")
-
-    @callback
-    def _mark_restored(self, kind: str) -> None:
-        self._restored.add(kind)
-        if self._started and self._restored == {"number", "switch"}:
+        self._restored = True
+        if self._started:
             self.hass.async_create_task(self._async_evaluate())
 
-    async def async_set_target(self, value: float) -> None:
-        """Change the target temperature."""
-        self.target = value
+    def threshold(self, profile: str, side: str) -> float | None:
+        """Return a profile's cool_above or heat_below trigger."""
+        found = next((p for p in self.settings.profiles if p.name == profile), None)
+        if found is None:
+            return None
+        return found.cool_above if side == CONF_COOL_ABOVE else found.heat_below
+
+    async def async_set_threshold(self, profile: str, side: str, value: float) -> None:
+        """Move one side of a profile, leaving everything else where it is."""
+        data = {**self._data, f"{profile}_{side}": value}
+        settings = build_settings(data)
+        crowded = next((p for p in crowded_profiles(settings) if p.name == profile), None)
+        if crowded is not None:
+            raise ServiceValidationError(
+                f"{self.name}: cooling must start at least {fmt(MIN_SIDE_GAP)}° above "
+                f"heating (cool \u2265{fmt(crowded.cool_above)}°, "
+                f"heat \u2264{fmt(crowded.heat_below)}°)"
+            )
+        self.apply_live(data)
+        # Saving to the room's settings keeps the config flow in step; the
+        # update listener sees only live keys changed and does not reload.
+        subentry = self._entry.subentries.get(self.room_id)
+        if subentry is not None:
+            self.hass.config_entries.async_update_subentry(self._entry, subentry, data=data)
+
+    @callback
+    def apply_live(self, data: Mapping[str, Any]) -> None:
+        """Take on changed thresholds without a reload."""
+        if dict(data) == self._data:
+            return
+        self._data = dict(data)
+        self.settings = build_settings(self._data)
         self._notify()
-        await self._async_evaluate()
+        if self._started:
+            self.hass.async_create_task(self._async_evaluate())
 
     async def async_set_enabled(self, value: bool) -> None:
         """Turn control on or off for this room."""
@@ -464,15 +499,16 @@ class RoomRunner:
                 next_start = f"{start:%H:%M}"
         return {
             "summary_profile": shown.name if shown else None,
-            "summary": band_summary(self.settings, shown, self.target) if shown else None,
+            "summary": band_summary(self.settings, shown) if shown else None,
             "window": profile_window(shown) if shown else None,
             "next_start": next_start,
             "solar_allowed": bool(self.has_solar and self.hub.allowed(self.room_id)),
             "bands": {
                 p.name: {
-                    **band(p, self.target),
+                    **band(self.settings, p),
+                    "swing": p.swing,
                     "window": profile_window(p),
-                    "summary": band_summary(self.settings, p, self.target),
+                    "summary": band_summary(self.settings, p),
                 }
                 for p in self.settings.profiles
             },
@@ -554,7 +590,7 @@ class RoomRunner:
     # -- evaluation ------------------------------------------------------
 
     async def _async_evaluate(self, *_: Any) -> None:
-        if not self._started or self._restored != {"number", "switch"}:
+        if not self._started or not self._restored:
             return
         async with self._lock:
             before = self.persisted()
@@ -580,7 +616,6 @@ class RoomRunner:
         inputs = Inputs(
             now=now,
             current=self._temperature(),
-            target=self.target,
             unit_mode=unit_mode,
             solar_ok=self.has_solar and self.hub.allowed(self.room_id),
             sleep_active=sleeping,

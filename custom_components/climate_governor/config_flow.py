@@ -30,26 +30,25 @@ from .const import (
     CONF_ALLOW_COOL,
     CONF_ALLOW_HEAT,
     CONF_CLIMATE,
-    CONF_DEFAULT_TARGET,
+    CONF_COOL_ABOVE,
     CONF_ENABLED,
     CONF_EST_LOAD_W,
     CONF_EXPORT_SENSOR,
     CONF_FAN_MODE,
+    CONF_HEAT_BELOW,
     CONF_MAX_SENSOR_AGE,
     CONF_MAX_SET,
     CONF_MIN_OFF,
     CONF_MIN_ON,
     CONF_MIN_SET,
     CONF_NAME,
-    CONF_OVERDRIVE,
     CONF_PROFILE_HEAT,
     CONF_PRIORITY,
+    CONF_PUSH,
     CONF_RESERVE_W,
     CONF_SLEEP_TIMER,
     CONF_SMOOTHING_MINUTES,
-    CONF_START_MARGIN,
-    CONF_STOP_MARGIN,
-    CONF_TARGET_OFFSET,
+    CONF_SWING,
     CONF_TEMP_SENSOR,
     CONF_WINDOW_END,
     CONF_WINDOW_START,
@@ -58,12 +57,15 @@ from .const import (
     DEFAULT_MIN_ON,
     DEFAULT_RESERVE_W,
     DEFAULT_SMOOTHING_MINUTES,
-    DEFAULT_TARGET,
     DOMAIN,
     PROFILE_OVERNIGHT,
     PROFILE_SOLAR,
     SUBENTRY_ROOM,
+    THRESHOLD_MAX,
+    THRESHOLD_MIN,
+    THRESHOLD_STEP,
 )
+from .runtime import build_settings, crowded_profiles
 
 
 def _box(low: float, high: float, step: float, unit: str | None = None) -> NumberSelector:
@@ -101,6 +103,7 @@ class ClimateGovernorConfigFlow(ConfigFlow, domain=DOMAIN):
     """Set up the single Climate Governor hub."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     @classmethod
     @callback
@@ -156,13 +159,13 @@ class RoomSubentryFlow(ConfigSubentryFlow):
             self._key(vol.Required, k(CONF_ENABLED), defaults[CONF_ENABLED]): BooleanSelector(),
             self._key(vol.Required, k(CONF_WINDOW_START), defaults[CONF_WINDOW_START]): TimeSelector(),
             self._key(vol.Required, k(CONF_WINDOW_END), defaults[CONF_WINDOW_END]): TimeSelector(),
-            self._key(vol.Required, k(CONF_START_MARGIN), defaults[CONF_START_MARGIN]): _box(0, 15, 0.5, "°"),
-            self._key(vol.Required, k(CONF_STOP_MARGIN), defaults[CONF_STOP_MARGIN]): _box(-5, 15, 0.5, "°"),
-            self._key(vol.Required, k(CONF_OVERDRIVE), defaults[CONF_OVERDRIVE]): _box(0, 10, 0.5, "°"),
+            self._key(vol.Required, k(CONF_COOL_ABOVE), defaults[CONF_COOL_ABOVE]): _box(THRESHOLD_MIN, THRESHOLD_MAX, THRESHOLD_STEP, "°C"),
+            self._key(vol.Required, k(CONF_HEAT_BELOW), defaults[CONF_HEAT_BELOW]): _box(THRESHOLD_MIN, THRESHOLD_MAX, THRESHOLD_STEP, "°C"),
+            self._key(vol.Required, k(CONF_SWING), defaults[CONF_SWING]): _box(0.5, 15, 0.5, "°"),
+            self._key(vol.Required, k(CONF_PUSH), defaults[CONF_PUSH]): _box(-5, 10, 0.5, "°"),
             self._key(vol.Required, k(CONF_PROFILE_HEAT), defaults[CONF_PROFILE_HEAT]): BooleanSelector(),
         }
         if solar:
-            fields[self._key(vol.Required, k(CONF_TARGET_OFFSET), defaults[CONF_TARGET_OFFSET])] = _box(-10, 10, 0.5, "°")
             fields[self._key(vol.Required, k(CONF_EST_LOAD_W), defaults[CONF_EST_LOAD_W])] = _box(100, 8000, 50, "W")
             fields[self._key(vol.Required, k(CONF_PRIORITY), defaults[CONF_PRIORITY])] = _box(1, 20, 1)
         return vol.Schema(fields)
@@ -180,7 +183,6 @@ class RoomSubentryFlow(ConfigSubentryFlow):
                 self._key(vol.Optional, CONF_SLEEP_TIMER): EntitySelector(
                     EntitySelectorConfig(domain="timer")
                 ),
-                self._key(vol.Required, CONF_DEFAULT_TARGET, DEFAULT_TARGET): _box(10, 35, 0.5, "°C"),
                 self._key(vol.Required, CONF_ALLOW_HEAT, True): BooleanSelector(),
                 self._key(vol.Required, CONF_ALLOW_COOL, True): BooleanSelector(),
                 self._key(vol.Optional, CONF_FAN_MODE): TextSelector(),
@@ -220,45 +222,57 @@ class RoomSubentryFlow(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Overnight profile."""
-        if user_input is not None:
-            self._data.update(user_input)
+        errors = self._take(PROFILE_OVERNIGHT, user_input)
+        if user_input is not None and not errors:
             return await self.async_step_solar()
         defaults = {
             CONF_ENABLED: True,
             CONF_WINDOW_START: "21:00:00",
             CONF_WINDOW_END: "06:00:00",
-            CONF_START_MARGIN: 5,
-            CONF_STOP_MARGIN: 0,
-            CONF_OVERDRIVE: 2,
+            CONF_COOL_ABOVE: 29,
+            CONF_HEAT_BELOW: 19,
+            CONF_SWING: 4,
+            CONF_PUSH: 1,
             CONF_PROFILE_HEAT: True,
         }
         return self.async_show_form(
             step_id="overnight",
             data_schema=self._profile_schema(PROFILE_OVERNIGHT, defaults, solar=False),
+            errors=errors,
         )
+
+    def _take(self, profile: str, user_input: dict[str, Any] | None) -> dict[str, str]:
+        """Store a profile step's input and check its triggers are far enough apart."""
+        if user_input is None:
+            return {}
+        self._data.update(user_input)
+        if any(p.name == profile for p in crowded_profiles(build_settings(self._data))):
+            return {"base": "sides_too_close"}
+        return {}
 
     async def async_step_solar(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Solar profile."""
-        if user_input is not None:
-            self._data.update(user_input)
+        errors = self._take(PROFILE_SOLAR, user_input)
+        if user_input is not None and not errors:
             return self._finish()
         defaults = {
             CONF_ENABLED: False,
             CONF_WINDOW_START: "09:00:00",
             CONF_WINDOW_END: "16:00:00",
-            CONF_START_MARGIN: 1,
-            CONF_STOP_MARGIN: 0.5,
-            CONF_OVERDRIVE: 0,
+            CONF_COOL_ABOVE: 26,
+            CONF_HEAT_BELOW: 20,
+            CONF_SWING: 1.5,
+            CONF_PUSH: 0,
             CONF_PROFILE_HEAT: False,
-            CONF_TARGET_OFFSET: -1,
             CONF_EST_LOAD_W: 1500,
             CONF_PRIORITY: 1,
         }
         return self.async_show_form(
             step_id="solar",
             data_schema=self._profile_schema(PROFILE_SOLAR, defaults, solar=True),
+            errors=errors,
         )
 
     def _finish(self) -> SubentryFlowResult:

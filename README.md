@@ -2,7 +2,7 @@
 
 Set-and-forget thermostat bands for split-system air conditioners in Home Assistant.
 
-Pick a target temperature for each room. The governor leaves the unit alone while the room stays inside a band around that target, switches it on when the room drifts outside, and switches it off again once the target is reached. Each room can run an overnight profile, a solar profile, or both, with its own settings.
+Each room's profiles have a cool trigger and a heat trigger. The governor leaves the unit alone while the room stays between them, switches it on when the room crosses one, and switches it off again once the room is back by the profile's swing. Each side can be raised or lowered on its own, from a dashboard, without touching the other side or the other profile.
 
 ## Install
 
@@ -26,14 +26,18 @@ Setpoints are rounded to the unit's step and clamped to both your limits and the
 
 ## Profiles
 
-A profile is active when its time window is open (windows may cross midnight). With a target of `T`:
+A profile is active when its time window is open (windows may cross midnight). Each profile has:
 
 | Setting | Meaning |
 | --- | --- |
-| Start margin | Start heating at `T - margin` or below, cooling at `T + margin` or above |
-| Stop margin | Stop heating at `T + margin`, cooling at `T - margin` |
-| Overdrive | Command the unit to `T + overdrive` (heat) or `T - overdrive` (cool) |
-| Target offset | Shift `T` while this profile is active (solar profile only) |
+| Cool when at or above | Start cooling once the room reaches this |
+| Heat when at or below | Start heating once the room falls to this |
+| Swing | Stop once the room is this far back past the trigger (cool stops at `cool trigger - swing`, heat at `heat trigger + swing`) |
+| Push | Command the unit this far beyond the stop point (negative for a gentler setpoint) |
+
+When a profile can both heat and cool, the triggers must be at least 2° apart, and each stop point is kept at least 1° short of the other side's trigger so the unit never stops where the opposite mode would start.
+
+The triggers are also `number` entities (for example `number.office_night_cool_above`), so they can be changed from a dashboard. A change applies immediately without reloading, and is saved to the room's settings, so the config flow always shows the same values.
 
 Profiles are checked in order, overnight first, and the first open one applies. When no profile is open, a unit the governor could be controlling is switched off. Units in other modes (dry, fan only) are left alone.
 
@@ -46,7 +50,7 @@ A solar profile only runs while there is spare export. Each room declares an est
 Each room gets a device with:
 
 - `switch` Enabled: turn governing on or off for the room.
-- `number` Target: the target temperature.
+- `number` Night/Solar cool above and heat below: one per side a profile can run (a side whose mode is not allowed gets no entity).
 - `sensor` Status: `disabled`, `sleep`, `idle`, `heating`, `cooling` or `waiting`, with `reason`, `profile`, `last_error`, `export_w` and `temperature_source` (`sensor` or `unit`) attributes.
 
 ## Development
