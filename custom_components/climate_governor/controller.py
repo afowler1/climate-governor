@@ -5,6 +5,7 @@ Nothing in here touches Home Assistant, so it can be unit tested directly.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from enum import StrEnum
@@ -134,6 +135,13 @@ def active_profile(settings: RoomSettings, now: time, solar_ok: bool) -> Profile
         if profile.gate_open(now, solar_ok):
             return profile
     return None
+
+
+def solar_only(settings: RoomSettings) -> RoomSettings:
+    """Drop every profile that does not run on excess solar (used in away mode)."""
+    return dataclasses.replace(
+        settings, profiles=tuple(p for p in settings.profiles if p.requires_solar)
+    )
 
 
 def snap(value: float, step: float, low: float, high: float) -> float:

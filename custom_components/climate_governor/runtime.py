@@ -78,6 +78,7 @@ from .controller import (
     heats,
     next_profile,
     profile_window,
+    solar_only,
     R_MIN_OFF,
     R_SLEEP,
 )
@@ -185,6 +186,8 @@ class SolarHub:
         self._store = _store(hass, entry.entry_id)
         # Room state saved before the last restart, keyed by room id.
         self.saved: dict[str, dict[str, Any]] = {}
+        # Away mode: rooms keep only their solar profile.
+        self.away = False
 
     async def async_load(self) -> None:
         """Load the room state saved before the last restart."""
@@ -265,6 +268,16 @@ class SolarHub:
     def _on_tick(self, now: Any) -> None:
         self._sample()
         self._notify()
+
+    async def async_set_away(self, value: bool) -> None:
+        """Turn away mode on or off and re-evaluate every room."""
+        if value == self.away:
+            return
+        self.away = value
+        _LOGGER.info("Away mode %s", "on" if value else "off")
+        self._notify()
+        for room in self.rooms.values():
+            await room.async_reevaluate()
 
     @property
     def allocated_w(self) -> float:
@@ -452,6 +465,16 @@ class RoomRunner:
         if self._started:
             self.hass.async_create_task(self._async_evaluate())
 
+    async def async_reevaluate(self) -> None:
+        """Evaluate now, e.g. after a hub-wide change."""
+        self._notify()
+        await self._async_evaluate()
+
+    @property
+    def active_settings(self) -> RoomSettings:
+        """The room's settings with away mode applied."""
+        return solar_only(self.settings) if self.hub.away else self.settings
+
     async def async_set_enabled(self, value: bool) -> None:
         """Turn control on or off for this room."""
         self.enabled = value
@@ -489,11 +512,12 @@ class RoomRunner:
     def band_attributes(self) -> dict[str, Any]:
         """Describe the band the room is governed by, for dashboards."""
         now = dt_util.now().time()
-        by_name = {p.name: p for p in self.settings.profiles}
+        active = self.active_settings
+        by_name = {p.name: p for p in active.profiles}
         shown = by_name.get(self.profile) if self.profile else None
         next_start = None
         if shown is None:
-            upcoming = next_profile(self.settings, now)
+            upcoming = next_profile(active, now)
             if upcoming:
                 shown, start = upcoming
                 next_start = f"{start:%H:%M}"
@@ -503,6 +527,7 @@ class RoomRunner:
             "window": profile_window(shown) if shown else None,
             "next_start": next_start,
             "solar_allowed": bool(self.has_solar and self.hub.allowed(self.room_id)),
+            "away_mode": self.hub.away,
             "bands": {
                 p.name: {
                     **band(self.settings, p),
@@ -571,20 +596,21 @@ class RoomRunner:
 
     def _effective_settings(self, climate: State | None) -> RoomSettings:
         """Narrow the configured limits to what the unit actually accepts."""
+        settings = self.active_settings
         if climate is None:
-            return self.settings
+            return settings
         attrs = climate.attributes
-        low = max(self.settings.min_set, _number(attrs.get("min_temp"), self.settings.min_set))
-        high = min(self.settings.max_set, _number(attrs.get("max_temp"), self.settings.max_set))
+        low = max(settings.min_set, _number(attrs.get("min_temp"), settings.min_set))
+        high = min(settings.max_set, _number(attrs.get("max_temp"), settings.max_set))
         if low > high:
-            low, high = self.settings.min_set, self.settings.max_set
+            low, high = settings.min_set, settings.max_set
         step = _number(attrs.get("target_temp_step"), 1.0) or 1.0
-        fan = self.settings.fan_mode
+        fan = settings.fan_mode
         if fan:
             modes = attrs.get("fan_modes") or []
             fan = next((m for m in modes if str(m).lower() == fan.lower()), None)
         return dataclasses.replace(
-            self.settings, min_set=low, max_set=high, step=step, fan_mode=fan
+            settings, min_set=low, max_set=high, step=step, fan_mode=fan
         )
 
     # -- evaluation ------------------------------------------------------

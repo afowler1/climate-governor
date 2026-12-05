@@ -111,6 +111,9 @@
     "switch": {
       "enabled": {
         "name": "Enabled"
+      },
+      "away_mode": {
+        "name": "Away mode"
       }
     },
     "number": {

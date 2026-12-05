@@ -14,6 +14,7 @@ from custom_components.climate_governor.controller import (
     decide,
     in_window,
     snap,
+    solar_only,
     stop_points,
 )
 
@@ -248,3 +249,29 @@ def test_band_hides_sides_that_never_run() -> None:
     assert points["stop_cool_at"] == 24.5
     assert points["heat_below"] is None
     assert points["stop_heat_at"] is None
+
+
+def test_away_mode_keeps_only_solar_profiles() -> None:
+    away = solar_only(settings(NIGHT, SOLAR))
+    assert [p.name for p in away.profiles] == ["solar"]
+
+
+def test_away_mode_skips_overnight_cooling() -> None:
+    hot_night = inputs(hour=23, current=33)
+    assert decide(settings(NIGHT, SOLAR), hot_night).kind is ActionKind.START
+    decision = decide(solar_only(settings(NIGHT, SOLAR)), hot_night)
+    assert decision.kind is ActionKind.NONE
+    assert decision.reason == "outside_profiles"
+
+
+def test_away_mode_stops_an_owned_overnight_run() -> None:
+    decision = decide(
+        solar_only(settings(NIGHT, SOLAR)), inputs(hour=23, unit_mode="cool", owned=True)
+    )
+    assert decision.kind is ActionKind.STOP
+
+
+def test_away_mode_still_cools_on_solar() -> None:
+    decision = decide(solar_only(settings(NIGHT, SOLAR)), inputs(hour=12, current=28, solar_ok=True))
+    assert decision.kind is ActionKind.START
+    assert decision.mode is HvacMode.COOL

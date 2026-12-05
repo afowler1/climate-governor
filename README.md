@@ -51,7 +51,11 @@ Each room gets a device with:
 
 - `switch` Enabled: turn governing on or off for the room.
 - `number` Night/Solar cool above and heat below: one per side a profile can run (a side whose mode is not allowed gets no entity).
-- `sensor` Status: `disabled`, `sleep`, `idle`, `heating`, `cooling` or `waiting`, with `reason`, `profile`, `last_error`, `export_w` and `temperature_source` (`sensor` or `unit`) attributes.
+- `sensor` Status: `disabled`, `sleep`, `idle`, `heating`, `cooling` or `waiting`, with `reason`, `profile`, `last_error`, `export_w`, `away_mode` and `temperature_source` (`sensor` or `unit`) attributes.
+
+The hub device has the solar export, budget and in-use sensors, and:
+
+- `switch` Away mode: while on, every room runs only its solar profile. Overnight profiles are skipped, and a unit the governor started overnight is switched off. The state survives restarts.
 
 ## Development
 
